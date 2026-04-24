@@ -1,0 +1,8 @@
+yfinance
+requests
+apscheduler
+pandas
+numpy
+psycopg2-binary
+openpyxl
+urllib3

@@ -1,0 +1,8 @@
+*.db
+*.log
+*.pid
+__pycache__/
+.env
+*.pyc
+bonds_cf.json
+*.xlsx

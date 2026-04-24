@@ -8,7 +8,8 @@ BACKGROUND: nohup python quant_dashboard.py > dashboard.log 2>&1 &
             kill $(cat dashboard.pid)
 """
 
-import os, time, sqlite3, logging, requests, warnings, threading, json
+import os, time, logging, requests, warnings, threading, json
+import psycopg2, psycopg2.extras
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from http.server import HTTPServer, BaseHTTPRequestHandler
@@ -83,9 +84,8 @@ else:
 
 # ─── CONFIG ───────────────────────────────────────────────────────────────────
 CONFIG = {
-    "DB_PATH": "quant_argentina.db",
     "TZ":      ZoneInfo("America/Argentina/Buenos_Aires"),
-    "PORT":    8050,
+    "PORT":    int(os.environ.get("PORT", 8050)),
 
     "ADR_TICKERS": {
         "PAM":   {"ratio_cedear": 25, "sector": "Energía",     "nombre": "Pampa Energía"},
@@ -154,37 +154,47 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(me
 log = logging.getLogger(__name__)
 
 # ─── DB ───────────────────────────────────────────────────────────────────────
+def get_conn():
+    url = os.environ["DATABASE_URL"]
+    if url.startswith("postgres://"):
+        url = url.replace("postgres://", "postgresql://", 1)
+    return psycopg2.connect(url)
+
 def init_db():
-    conn = sqlite3.connect(CONFIG["DB_PATH"])
-    conn.executescript("""
-        CREATE TABLE IF NOT EXISTS prices (
-            id INTEGER PRIMARY KEY AUTOINCREMENT, ticker TEXT NOT NULL, date TEXT NOT NULL,
-            close REAL, volume REAL, source TEXT DEFAULT 'yfinance', UNIQUE(ticker, date));
-        CREATE TABLE IF NOT EXISTS macro (
-            id INTEGER PRIMARY KEY AUTOINCREMENT, variable TEXT NOT NULL, date TEXT NOT NULL,
-            value REAL, source TEXT, UNIQUE(variable, date));
-        CREATE TABLE IF NOT EXISTS signals (
-            id INTEGER PRIMARY KEY AUTOINCREMENT, ticker TEXT NOT NULL, date TEXT NOT NULL,
-            signal TEXT, value REAL, direction TEXT, UNIQUE(ticker, date, signal));
-        CREATE TABLE IF NOT EXISTS bonds_live (
-            id INTEGER PRIMARY KEY AUTOINCREMENT, ticker TEXT NOT NULL, fetched_at TEXT NOT NULL,
-            precio REAL, var_pct REAL, ley TEXT, moneda TEXT, tipo TEXT, emisor TEXT,
-            UNIQUE(ticker, fetched_at));
-    """)
-    conn.commit(); conn.close()
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute("""CREATE TABLE IF NOT EXISTS prices (
+        id SERIAL PRIMARY KEY, ticker TEXT NOT NULL, date TEXT NOT NULL,
+        close REAL, volume REAL, source TEXT DEFAULT 'yfinance', UNIQUE(ticker, date))""")
+    cur.execute("""CREATE TABLE IF NOT EXISTS macro (
+        id SERIAL PRIMARY KEY, variable TEXT NOT NULL, date TEXT NOT NULL,
+        value REAL, source TEXT, UNIQUE(variable, date))""")
+    cur.execute("""CREATE TABLE IF NOT EXISTS signals (
+        id SERIAL PRIMARY KEY, ticker TEXT NOT NULL, date TEXT NOT NULL,
+        signal TEXT, value REAL, direction TEXT, UNIQUE(ticker, date, signal))""")
+    cur.execute("""CREATE TABLE IF NOT EXISTS bonds_live (
+        id SERIAL PRIMARY KEY, ticker TEXT NOT NULL, fetched_at TEXT NOT NULL,
+        precio REAL, var_pct REAL, ley TEXT, moneda TEXT, tipo TEXT, emisor TEXT,
+        UNIQUE(ticker, fetched_at))""")
+    conn.commit(); cur.close(); conn.close()
 
 def db_upsert(table, rows):
     if not rows: return
-    conn = sqlite3.connect(CONFIG["DB_PATH"])
+    conn = get_conn()
+    cur = conn.cursor()
     cols = list(rows[0].keys())
-    conn.executemany(f"INSERT OR REPLACE INTO {table} ({','.join(cols)}) VALUES ({','.join(':'+c for c in cols)})", rows)
-    conn.commit(); conn.close()
+    sql = f"INSERT INTO {table} ({','.join(cols)}) VALUES ({','.join(['%s']*len(cols))}) ON CONFLICT DO NOTHING"
+    cur.executemany(sql, [tuple(r[c] for c in cols) for r in rows])
+    conn.commit(); cur.close(); conn.close()
 
 def db_query(sql, params=()):
-    conn = sqlite3.connect(CONFIG["DB_PATH"])
-    df = pd.read_sql_query(sql, conn, params=params)
-    conn.close()
-    return df
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute(sql, params if params else None)
+    cols = [d[0] for d in cur.description]
+    rows = cur.fetchall()
+    cur.close(); conn.close()
+    return pd.DataFrame(rows, columns=cols) if rows else pd.DataFrame(columns=cols)
 
 # ─── COLLECTORS ───────────────────────────────────────────────────────────────
 def fetch_yfinance():
@@ -274,14 +284,14 @@ def fetch_all():
 # ─── SIGNALS ──────────────────────────────────────────────────────────────────
 def get_price_series(ticker, days=252):
     cutoff = (datetime.now(ART) - timedelta(days=days)).strftime("%Y-%m-%d")
-    df = db_query("SELECT date, close FROM prices WHERE ticker=? AND date>=? ORDER BY date", (ticker, cutoff))
+    df = db_query("SELECT date, close FROM prices WHERE ticker=%s AND date>=%s ORDER BY date", (ticker, cutoff))
     if df.empty: return pd.Series(dtype=float)
     df["date"] = pd.to_datetime(df["date"])
     return df.set_index("date")["close"]
 
 def get_macro_series(var, days=365):
     cutoff = (datetime.now(ART) - timedelta(days=days)).strftime("%Y-%m-%d")
-    df = db_query("SELECT date, value FROM macro WHERE variable=? AND date>=? ORDER BY date", (var, cutoff))
+    df = db_query("SELECT date, value FROM macro WHERE variable=%s AND date>=%s ORDER BY date", (var, cutoff))
     if df.empty: return pd.Series(dtype=float)
     df["date"] = pd.to_datetime(df["date"])
     return df.set_index("date")["value"]
@@ -311,11 +321,11 @@ def compute_signals():
 
 # ─── HELPERS ──────────────────────────────────────────────────────────────────
 def get_macro(var):
-    df = db_query("SELECT value FROM macro WHERE variable=? ORDER BY date DESC LIMIT 1", (var,))
+    df = db_query("SELECT value FROM macro WHERE variable=%s ORDER BY date DESC LIMIT 1", (var,))
     return float(df["value"].iloc[0]) if not df.empty else None
 
 def get_signal(ticker, signal):
-    df = db_query("SELECT value, direction FROM signals WHERE ticker=? AND signal=? ORDER BY date DESC LIMIT 1", (ticker, signal))
+    df = db_query("SELECT value, direction FROM signals WHERE ticker=%s AND signal=%s ORDER BY date DESC LIMIT 1", (ticker, signal))
     if df.empty: return None, "NEUTRAL"
     return float(df["value"].iloc[0]), df["direction"].iloc[0]
 
@@ -387,7 +397,7 @@ def series_to_chartjs(series, limit=180):
 
 def get_bonds_latest(tipo):
     df = db_query("""SELECT ticker,precio,var_pct,ley,moneda,fetched_at FROM bonds_live
-        WHERE tipo=? AND fetched_at=(SELECT MAX(fetched_at) FROM bonds_live WHERE tipo=?) ORDER BY ticker""", (tipo,tipo))
+        WHERE tipo=%s AND fetched_at=(SELECT MAX(fetched_at) FROM bonds_live WHERE tipo=%s) ORDER BY ticker""", (tipo,tipo))
     return df
 
 # ─── HTML ─────────────────────────────────────────────────────────────────────
@@ -854,7 +864,7 @@ def page_monetario():
     def _yoy_roll30(s, days_back=730):
         """YoY % change (365-business days approx) then 30-day rolling mean, last 365 days."""
         cutoff = (now - timedelta(days=days_back)).strftime("%Y-%m-%d")
-        df2 = db_query("SELECT date, value FROM macro WHERE variable=? AND date>=? ORDER BY date",
+        df2 = db_query("SELECT date, value FROM macro WHERE variable=%s AND date>=%s ORDER BY date",
                        (s.name if hasattr(s,'name') and s.name else "_", cutoff))
         return pd.Series(dtype=float)  # placeholder — computed below
 
@@ -1000,7 +1010,7 @@ def page_monetario():
     def _prev(var, days=30):
         cutoff = (now - timedelta(days=days+5)).strftime("%Y-%m-%d")
         lim = (now - timedelta(days=days-5)).strftime("%Y-%m-%d")
-        df2 = db_query("SELECT value FROM macro WHERE variable=? AND date>=? AND date<=? ORDER BY ABS(julianday(date)-julianday(?)) LIMIT 1",
+        df2 = db_query("SELECT value FROM macro WHERE variable=%s AND date>=%s AND date<=%s ORDER BY ABS(date::date - %s::date) LIMIT 1",
                        (var, cutoff, lim, (now - timedelta(days=days)).strftime("%Y-%m-%d")))
         return float(df2["value"].iloc[0]) if not df2.empty else None
 
@@ -1525,7 +1535,7 @@ def build_html(path="/", query={}):
 
 <div class="footer">
   SIGMA TERMINAL &nbsp;·&nbsp; yfinance · BCRA API · DolarAPI · data912 · ArgentinaDatos
-  &nbsp;·&nbsp; DB: {CONFIG['DB_PATH']}
+  &nbsp;·&nbsp; DB: PostgreSQL
 </div>
 </body>
 </html>"""
